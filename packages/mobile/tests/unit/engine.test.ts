@@ -10,7 +10,7 @@ import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { AppError } from 'agent-device';
+import { AppError, formatPinnedRef } from 'agent-device';
 import { decodePng, encodePng } from '../helpers/png.ts';
 import type { EngineFixtureContext, EngineSnapshot, FixtureOperations, LocatorExpression, OperationContext, SemanticNode } from '@e2e-dev/core/engine';
 import { describeEngine } from '@e2e-dev/core/engine';
@@ -114,7 +114,7 @@ describe('manifest', () => {
     expect(Object.keys(pinned.session!).toSorted()).toEqual(['back', 'openLink', 'reset', 'restart']);
     // No `open`: a device app has no URL. No select verb either: the touch surface has no option lists to pick from.
     expect(pinned.session!.open).toBeUndefined();
-    expect(pinned.actions).toEqual(['tap', 'doubleTap', 'multiTap', 'longPress', 'fill', 'clear', 'press', 'check', 'uncheck', 'focus', 'hover', 'dragTo', 'swipe']);
+    expect(pinned.actions).toEqual(['tap', 'doubleTap', 'multiTap', 'longPress', 'fill', 'clear', 'press', 'check', 'uncheck', 'focus', 'hover', 'dragTo', 'swipe', 'scrollTo']);
     expect(pinned.state).toBeUndefined();
   });
 
@@ -3163,7 +3163,7 @@ describe('device fixture', () => {
     expect(h.fake.lastArgs('interactions.scroll')).toEqual({ direction: 'down', postGestureStabilization: false });
   });
 
-  it('counts a back, home, remote or hardware button press, shake, alert, keyboard, rotation, or fold as an action, so a control that arrives with it waits out the transition budget', async () => {
+  it('counts a back, home, remote or hardware button press, shake, lock, unlock, alert, keyboard, rotation, or fold as an action, so a control that arrives with it waits out the transition budget', async () => {
     autoAdvanceTimers();
     const h = harness({ transition: 120 });
     await openAttempt(h);
@@ -3176,6 +3176,8 @@ describe('device fixture', () => {
       () => remoteTool(h, 'select'),
       () => device.pressButton('volume-up'),
       () => device.shake(),
+      () => device.lock(),
+      () => device.unlock(),
       () => device.alert('accept'),
       () => device.dismissKeyboard(),
       () => device.setOrientation('landscape-left'),
@@ -3321,6 +3323,8 @@ describe('device fixture', () => {
     await device.home();
     await device.back();
     await device.shake();
+    await device.lock();
+    await device.unlock();
     await device.alert('accept');
     await device.dismissKeyboard();
     expect(await device.clipboard()).toBe('pasted');
@@ -3342,6 +3346,8 @@ describe('device fixture', () => {
       ['command.home', { platform: 'ios' }],
       ['command.back', { settle: true, settleQuietMs: 150 }],
       ['command.shake', { platform: 'ios' }],
+      ['command.lockScreen', { platform: 'ios', action: 'lock' }],
+      ['command.lockScreen', { platform: 'ios', action: 'unlock' }],
       ['command.alert', { platform: 'ios', action: 'accept' }],
       ['command.keyboard', { action: 'dismiss' }],
       ['command.clipboard', { platform: 'ios', action: 'read' }],
@@ -3833,6 +3839,89 @@ describe('device fixture', () => {
     });
   });
 
+  it('locks and unlocks the selected device through agent-device\'s one lock-screen command', async () => {
+    const android = harness({ platform: 'android', device: 'emulator-5554', bundleId: 'com.example.app' });
+    await openAttempt(android);
+    android.fake.respond('command.lockScreen', (args) => ({
+      action: 'lock-screen',
+      state: (args as { action: string }).action === 'lock' ? 'locked' : 'unlocked',
+      message: 'done',
+    }));
+    const before = android.fake.calls.length;
+    await expect(fixture(android).lock()).resolves.toBeUndefined();
+    await expect(fixture(android).unlock()).resolves.toBeUndefined();
+    expect(android.fake.calls.slice(before).map((call) => [call.method, call.args])).toEqual([
+      ['command.lockScreen', { platform: 'android', serial: 'emulator-5554', action: 'lock' }],
+      ['command.lockScreen', { platform: 'android', serial: 'emulator-5554', action: 'unlock' }],
+    ]);
+  });
+
+  it('maps agent-device\'s lock-screen refusals to UNSUPPORTED_CAPABILITY with a message that names the cause and the way out', async () => {
+    // agent-device 0.21.43's own refusals, as its daemon and the iOS runner raise them.
+    const refusals = [
+      {
+        platform: 'ios' as const,
+        method: 'lock' as const,
+        error: new AppError('UNSUPPORTED_OPERATION', 'Runtime operation lock-screen is unavailable', {
+          reason: 'unsupported-device-kind',
+          hint: 'lock-screen is supported on iPhone and iPad simulators only.',
+        }),
+        cause: 'lock-screen is supported on iPhone and iPad simulators only.',
+      },
+      {
+        platform: 'android' as const,
+        method: 'lock' as const,
+        error: new AppError('UNSUPPORTED_OPERATION', 'The screen lock of Pixel 9 is set to None, so there is no lock screen to show', {
+          reason: 'lock-screen-disabled',
+          dispatched: 'no',
+          hint: 'Set a screen lock other than None in Settings > Security > Screen lock (Swipe needs no credential), then retry.',
+        }),
+        cause: 'set to None',
+      },
+      {
+        platform: 'android' as const,
+        method: 'unlock' as const,
+        error: new AppError('UNSUPPORTED_OPERATION', 'The screen lock of Pixel 9 asks for a credential (pin), which lock-screen unlock does not enter', {
+          reason: 'lock-screen-secure',
+          credentialType: 'pin',
+          dispatched: 'no',
+          hint: 'unlock never enters a credential. Unlock the device by hand, or remove its screen lock in Settings > Security, then retry.',
+        }),
+        cause: 'asks for a credential (pin)',
+      },
+      {
+        platform: 'ios' as const,
+        method: 'unlock' as const,
+        error: new AppError('UNSUPPORTED_OPERATION', 'The simulator asks for a passcode, which lock-screen unlock does not enter', {
+          runnerErrorCode: 'LOCK_SCREEN_SECURE',
+          reason: 'lock-screen-secure',
+          dispatched: 'unknown',
+          hint: 'Enter the passcode by hand, or turn it off in Settings > Face ID & Passcode, then retry.',
+        }),
+        cause: 'asks for a passcode',
+      },
+    ];
+    for (const refusal of refusals) {
+      const h = harness(refusal.platform === 'android' ? { platform: 'android', bundleId: 'com.example.app' } : {});
+      await openAttempt(h);
+      h.fake.respond('command.lockScreen', () => {
+        throw refusal.error;
+      });
+      const failure = fixture(h)[refusal.method]();
+      await expect(failure).rejects.toMatchObject({ code: 'UNSUPPORTED_CAPABILITY', message: expect.stringContaining(refusal.cause) });
+      await expect(failure).rejects.toMatchObject({ message: expect.stringContaining(`Hint: ${String(refusal.error.details?.hint)}`) });
+    }
+  });
+
+  it('reports a lock state the device never confirmed as ENGINE_FAILURE, with agent-device\'s message', async () => {
+    const h = harness({ platform: 'android', bundleId: 'com.example.app' });
+    await openAttempt(h);
+    h.fake.respond('command.lockScreen', () => {
+      throw new AppError('COMMAND_FAILED', 'Pixel 9 still reports the keyguard hidden', { reason: 'lock-screen-unverified', dispatched: 'unknown' });
+    });
+    await expect(fixture(h).lock()).rejects.toMatchObject({ code: 'ENGINE_FAILURE', message: expect.stringContaining('still reports the keyguard hidden') });
+  });
+
   it('measures toBeInViewport against the unfolded screen after fold', async () => {
     const h = harness({ platform: 'android', bundleId: 'com.example.app' });
     // A real device's screenshot reports no logical size, so the tree's size stands once it changes.
@@ -3919,7 +4008,8 @@ describe('reference lifetime and cancellation', () => {
 describe('snapshot generations', () => {
   /**
    * agent-device's ref admission: every capture starts a new generation, and
-   * a ref pinned with `~s<generation>` is refused unless it names the newest.
+   * a pinned ref is refused unless it names the newest capture. The installed
+   * SDK owns the pin grammar; the fake must not accept an adapter's old spelling.
    */
   function generations(h: Harness, nodes: () => readonly RawNode[] = () => SETTINGS_NODES): void {
     let generation = 6;
@@ -3928,8 +4018,8 @@ describe('snapshot generations', () => {
       return { ...SETTINGS_SNAPSHOT, nodes: nodes(), refsGeneration: generation };
     });
     const admit = (ref: string): void => {
-      const pinned = /~s(\d+)$/.exec(ref);
-      if (pinned !== null && Number(pinned[1]) !== generation) {
+      const current = new Set(nodes().map((node) => formatPinnedRef(node.ref!, generation)));
+      if (!current.has(ref)) {
         throw new AppError('COMMAND_FAILED', `Ref ${ref} was minted from a superseded snapshot generation`, { reason: 'ref_generation_mismatch', dispatched: 'no' });
       }
     };
@@ -3954,9 +4044,9 @@ describe('snapshot generations', () => {
     await h.engine.perform!(toggle!.ref, { kind: 'check' }, op);
     await h.engine.perform!(about!.ref, { kind: 'dragTo', target: back!.ref }, op);
     expect(h.fake.calls.slice(before).map((call) => [call.method, call.args])).toEqual([
-      ['interactions.press', { ref: '@e4~s7', settle: true, settleQuietMs: 150 }],
-      ['interactions.press', { ref: '@e6~s7', settle: true, settleQuietMs: 150 }],
-      ['interactions.drag', { source: '@e4~s7', destination: '@e3~s7' }],
+      ['interactions.press', { ref: formatPinnedRef('@e4', 7), settle: true, settleQuietMs: 150 }],
+      ['interactions.press', { ref: formatPinnedRef('@e6', 7), settle: true, settleQuietMs: 150 }],
+      ['interactions.drag', { source: formatPinnedRef('@e4', 7), destination: formatPinnedRef('@e3', 7) }],
     ]);
   });
 
@@ -3967,7 +4057,7 @@ describe('snapshot generations', () => {
     const about = await observed(h, 'About');
     await h.engine.locate!(testIdQuery('BackButton'), operation());
     await expect(h.engine.perform!(about.ref, { kind: 'tap' }, operation())).rejects.toMatchObject({ code: 'NODE_STALE', retryable: true });
-    expect(h.fake.lastArgs('interactions.press')).toMatchObject({ ref: '@e4~s7' });
+    expect(h.fake.lastArgs('interactions.press')).toMatchObject({ ref: formatPinnedRef('@e4', 7) });
   });
 
   it('drags between nodes located in separate captures from the newest one', async () => {
@@ -3978,7 +4068,7 @@ describe('snapshot generations', () => {
     const [about] = await h.engine.locate!(testIdQuery('ABOUT'), step);
     const [back] = await h.engine.locate!(testIdQuery('BackButton'), step);
     await h.engine.perform!(about!.ref, { kind: 'dragTo', target: back!.ref }, step);
-    expect(h.fake.lastArgs('interactions.drag')).toEqual({ source: '@e4~s8', destination: '@e3~s8' });
+    expect(h.fake.lastArgs('interactions.drag')).toEqual({ source: formatPinnedRef('@e4', 8), destination: formatPinnedRef('@e3', 8) });
   });
 
   it('pins a control found again after a transition to the capture it was found in', async () => {
@@ -3989,7 +4079,7 @@ describe('snapshot generations', () => {
     const step: OperationContext = { ...operation(), origin: 'test' };
     const about = await observed(h, 'About');
     await h.engine.perform!(about.ref, { kind: 'tap' }, step);
-    expect(h.fake.lastArgs('interactions.press')).toEqual({ ref: '@e4~s8' });
+    expect(h.fake.lastArgs('interactions.press')).toEqual({ ref: formatPinnedRef('@e4', 8) });
   });
 
   it('drags from a source found again after a transition to a target located before it', async () => {
@@ -4002,7 +4092,7 @@ describe('snapshot generations', () => {
     const [back] = await h.engine.locate!(testIdQuery('BackButton'), step);
     await h.engine.perform!(about!.ref, { kind: 'dragTo', target: back!.ref }, step);
     // The launch leaves the source in transition, so it is found again in a third capture.
-    expect(h.fake.lastArgs('interactions.drag')).toEqual({ source: '@e4~s9', destination: '@e3~s9' });
+    expect(h.fake.lastArgs('interactions.drag')).toEqual({ source: formatPinnedRef('@e4', 9), destination: formatPinnedRef('@e3', 9) });
   });
 
   it('refuses a drag whose source a newer capture lists nowhere it was, before sending it', async () => {

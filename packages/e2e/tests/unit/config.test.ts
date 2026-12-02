@@ -346,7 +346,7 @@ describe('resolveConfig', () => {
       PORT: '3000',
     });
     expect(() => resolveApp({ url, command: { executable: 'node', env: ['PORT=3000'] } } as never)).toThrow(
-      'target "web" app.command.env must be an object of variable name to string',
+      'target "web" app.command.env must be an object of variable names to strings, like { PORT: \'3000\' }, or a function that returns one',
     );
     expect(() => resolveApp({ url, command: { executable: 'node', env: { PORT: 3000 } } } as never)).toThrow(
       expect.objectContaining({ code: 'INVALID_CONFIG', message: 'target "web" app.command.env.PORT must be a string, got 3000' }),
@@ -536,6 +536,14 @@ describe('resolveConfig', () => {
     expect(() => resolve({ credentials })).toThrow(/credential "admin" has no username; set username or E2E_USER_ADMIN_USERNAME/);
   });
 
+  it('takes a credential set to undefined from E2E_USER_<NAME>_USERNAME and _PASSWORD, and rejects one missing from both', () => {
+    const credentials = { admin: undefined };
+    const resolved = resolve({ credentials }, { E2E_USER_ADMIN_USERNAME: 'from-env', E2E_USER_ADMIN_PASSWORD: 'from-env-pass' }).credentials.get('admin');
+    expect(resolved?.username).toBe('from-env');
+    expect(resolved?.password.value).toBe('from-env-pass');
+    expect(() => resolve({ credentials })).toThrow(/credential "admin" has no username; set username or E2E_USER_ADMIN_USERNAME/);
+  });
+
   it('rejects an empty credential password at config time, including an empty env override', () => {
     expect(() =>
       resolve({
@@ -594,6 +602,9 @@ describe('resolveConfig', () => {
       launchArguments: ['-e2e'],
       permissions: { camera: 'grant' },
     });
+    expect(resolveApp({ bundleId: 'dev.shop.app', permissions: { camera: 'grant', microphone: undefined } }).permissions).toStrictEqual({ camera: 'grant' });
+    // A name that is the prototype's accessor still reaches the engine, which rejects a name it doesn't know.
+    expect(Object.keys(resolveApp({ bundleId: 'dev.shop.app', permissions: { ['__proto__']: 'grant' } }).permissions ?? {})).toEqual(['__proto__']);
   });
 
   it("takes 'all' only on an engine that declares grantsAllPermissions, which receives it as allPermissions", () => {
@@ -639,13 +650,23 @@ describe('resolveConfig', () => {
     expect(() => resolveApp({ launchArguments: null } as never)).toThrow(`${shape}, got null`);
     expect(() => resolveApp({ launchArguments: new Map([['AppleLocale', 'fr_FR']]) } as never)).toThrow(`${shape}, got a Map`);
     expect(() => resolveApp({ launchArguments: { '': 'x' } })).toThrow('target "web" app.launchArguments has an empty argument name');
-    expect(() => resolveApp({ launchArguments: { 'Apple Locale': 'fr_FR' } })).toThrow(
-      'target "web" app.launchArguments argument name "Apple Locale" must have no whitespace or control characters',
-    );
+    expect(resolveApp({ bundleId: 'dev.shop.app', launchArguments: { 'NSSplitView Subview Frames Main': ['0, 0, 200, 600'] } }).launchArguments).toEqual({
+      'NSSplitView Subview Frames Main': ['0, 0, 200, 600'],
+    });
+    for (const name of [' AppleLocale', 'AppleLocale ']) {
+      expect(() => resolveApp({ launchArguments: { [name]: 'fr_FR' } })).toThrow(
+        `target "web" app.launchArguments argument name ${JSON.stringify(name)} must not start or end with a space`,
+      );
+    }
+    for (const name of ['Apple\tLocale', 'Apple\u00a0Locale', 'Apple\u2028Locale']) {
+      expect(() => resolveApp({ launchArguments: { [name]: 'fr_FR' } })).toThrow(
+        `target "web" app.launchArguments argument name ${JSON.stringify(name)} must have no control characters and no whitespace other than a space`,
+      );
+    }
     expect(() => resolveApp({ launchArguments: { '-AppleLocale': 'fr_FR' } })).toThrow(
       'target "web" app.launchArguments argument name "-AppleLocale" starts with a dash; remove the dash, the engine adds it',
     );
-    expect(() => resolveApp({ launchArguments: { 'a\u0000b': 'x' } })).toThrow('argument name "a\\u0000b" must have no whitespace or control characters');
+    expect(() => resolveApp({ launchArguments: { 'a\u0000b': 'x' } })).toThrow('argument name "a\\u0000b" must have no control characters and no whitespace other than a space');
     expect(() => resolveApp({ launchArguments: { env: 'a\u0000' } })).toThrow('target "web" app.launchArguments.env holds a NUL character');
     expect(() => resolveApp({ launchArguments: { tags: ['a', 'b\u0000'] } })).toThrow('target "web" app.launchArguments.tags holds a NUL character');
     expect(() => resolveApp({ launchArguments: ['-a', 'b\u0000'] })).toThrow('target "web" app.launchArguments item 1 holds a NUL character');
@@ -1399,6 +1420,14 @@ describe('resolveConfig', () => {
       expect(refusal({ output: 'e2e', tests: 'e2e/login.e2e.ts' })).toContain('holds e2e,');
     });
 
+    it('reads a directory whose name starts with two dots as a directory inside, not a way out', () => {
+      expect(resolve({ output: '..reports' }).output).toBe(path.join(ROOT, '..reports'));
+      expect(resolve({ output: 'out/...e2e' }).output).toBe(path.join(ROOT, 'out', '...e2e'));
+      expect(refusal({ output: '.cache/..results', cache: { dir: '.cache' } })).toContain('is the cache directory .cache or inside it');
+      expect(refusal({ cache: { dir: '.e2e/results/..cache' } })).toContain('would hold cache.dir .e2e/results/..cache under results/');
+      expect(refusal({ output: 'out', tests: 'out/..specs/**/*.e2e.ts' })).toContain('holds out/..specs');
+    });
+
     it('names the default output when it is the one refused', () => {
       expect(refusal({ cache: { dir: '.e2e' } })).toBe(
         'output ".e2e" (the default) is the cache directory .e2e or inside it; keep results and the replay cache apart',
@@ -1541,5 +1570,73 @@ describe('discoverConfig', () => {
         expect.objectContaining({ code: 'CONFIG_NOT_FOUND', message: `config file not found: ${path.join(root, 'missing.config.ts')}` }),
       );
     });
+  });
+});
+
+describe('services', () => {
+  it.each([
+    { services: [], message: 'services must be a plain object keyed by name, like services: { email: defineService({ ... }) }' },
+    { services: 'email', message: 'services must be a plain object keyed by name, like services: { email: defineService({ ... }) }' },
+    { services: { email: {} }, message: 'services.email must be a service from defineService({ async *start() { ... } })' },
+    { services: { email: { start: 'http://email.test' } }, message: 'services.email must be a service from defineService({ async *start() { ... } })' },
+    { services: { email: null }, message: 'services.email must be a service from defineService({ async *start() { ... } })' },
+    {
+      services: {
+        email: {
+          async *start() {
+            yield {};
+          },
+          stop: () => undefined,
+        },
+      },
+      message: 'services.email has unknown key "stop"',
+    },
+    {
+      services: {
+        email: {
+          startupTimeout: '2m',
+          async *start() {
+            yield {};
+          },
+        },
+      },
+      message: 'services.email.startupTimeout must be a positive safe integer of milliseconds, got "2m"',
+    },
+    {
+      services: {
+        email: {
+          shutdownTimeout: 0,
+          async *start() {
+            yield {};
+          },
+        },
+      },
+      message: 'services.email.shutdownTimeout must be a positive safe integer of milliseconds, got 0',
+    },
+  ])('refuses $message', ({ services, message }) => {
+    expect(() => resolve(invalid({ services }))).toThrow(expect.objectContaining({ code: 'INVALID_CONFIG', message: expect.stringContaining(message) }));
+  });
+
+  it('keeps the services in key order', () => {
+    const service = {
+      async *start() {
+        yield {};
+      },
+    };
+
+    expect(resolve({ services: { beta: service, alpha: service } }).services).toEqual([
+      ['beta', service],
+      ['alpha', service],
+    ]);
+  });
+
+  it('starts nothing for a service set to undefined', () => {
+    const service = {
+      async *start() {
+        yield {};
+      },
+    };
+
+    expect(resolve({ services: { email: undefined, alpha: service } }).services).toEqual([['alpha', service]]);
   });
 });

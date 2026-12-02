@@ -9,6 +9,7 @@ import { ctrf, json, junit, line, list as listReporter, markdown } from '../../s
 import {
   credentials,
   defineConfig,
+  defineService,
   expect,
   secrets,
   unique,
@@ -303,8 +304,10 @@ subscriptionModel satisfies ModelInstance;
 
 // Secrets: a bare value or a provider; every handle is the same opaque Secret.
 ({ targets, secrets: { key: 'sk_test', totp: () => '123456' } }) satisfies E2EConfig;
-// @ts-expect-error a secret needs a value; an env variable that may be unset must be defaulted.
+// A secret may be undefined, like an env variable that may be unset: E2E_SECRET_KEY gives the value, or the config load fails.
 ({ targets, secrets: { key: process.env['STRIPE_KEY'] } }) satisfies E2EConfig;
+// @ts-expect-error a secret is a string or a provider
+({ targets, secrets: { key: 42 } }) satisfies E2EConfig;
 secrets.get('key') satisfies Secret;
 // An engine declares the secrets its options hold and resolves them per attempt.
 ({ name: 'gated', version: '1.0.0', spiVersion: 1, secrets: [secrets.get('key')] }) satisfies Engine;
@@ -516,6 +519,9 @@ finishedRun.lastRun satisfies FinishedRun['report'] | undefined;
 // A reporter folds a --last-failed rerun into the runs before it the way the runner does.
 foldLastRun(finishedRun.report, finishedRun.lastRun ?? finishedRun.report) satisfies Report;
 finishedRun.report.run.shard?.index satisfies number | undefined;
+finishedRun.report.run.merge?.shardDurationMs satisfies number | undefined;
+finishedRun.report.run.merge?.shards[0]?.configDigest satisfies string | undefined;
+finishedRun.report.run.merge?.shards[0]?.exitCode satisfies RunExitCode | undefined;
 // @ts-expect-error the shard marker is set or absent, never false
 ({ cause: 'filtered', reason: 'outside the shard', otherShard: false }) satisfies NonNullable<Report['run']['results'][number]['skip']>;
 // @ts-expect-error the run status is a closed union
@@ -661,6 +667,8 @@ screen.getByRole('grid').getByRole('rowgroup').getByRole('gridcell');
 screen.getByRole('carousel');
 // @ts-expect-error a Playwright role the vocabulary does not carry stays out
 screen.getByRole('generic');
+// @ts-expect-error static text is `text` in a device or desktop tree, which getByText finds; it is not a role
+screen.getByRole('text', 'Words');
 // @ts-expect-error img is an alias getByRole accepts, never a Role an engine emits
 'img' satisfies Role;
 'image' satisfies Role;
@@ -816,6 +824,13 @@ test.slow('imports a large file');
 test.slow('slow', async () => {});
 // @ts-expect-error the condition is a boolean
 test.slow(1);
+// step resolves to what its body returns, sync or async.
+void (test.step('Log in', async () => 7) satisfies Promise<number>);
+void (test.step('Read the title', () => 'Home') satisfies Promise<string>);
+// @ts-expect-error a step needs a body
+void test.step('Log in');
+// @ts-expect-error the title is a string
+void test.step(1, async () => {});
 test.fail('gap', async () => {}) satisfies ReturnType<typeof test>;
 void (test.fail(false) satisfies void);
 test('gap', { fail: 'known gap' }, async () => {});
@@ -896,6 +911,14 @@ void screen.getByRole('button').doubleTap({ count: 3 });
 declare const multiTapAction: Extract<import('../../src/engine/index.ts').LocatorAction, { kind: 'multiTap' }>;
 void (multiTapAction.count satisfies number);
 void (multiTapAction.modifiers satisfies readonly KeyModifier[] | undefined);
+void screen.scrollTo('bottom');
+void screen.getByTestId('feed').scrollTo('left', { timeout: 1_000 });
+// @ts-expect-error scrollTo takes an edge, not a position: positions are web-only, through browser.evaluate.
+void screen.scrollTo({ x: 0, y: 500 });
+// @ts-expect-error an edge is top, bottom, left, or right; corners are two calls.
+void screen.scrollTo('bottomRight');
+declare const scrollToAction: Extract<import('../../src/engine/index.ts').LocatorAction, { kind: 'scrollTo' }>;
+void (scrollToAction.edge satisfies import('../../src/index.ts').ScrollEdge);
 // @ts-expect-error a point has both coordinates.
 void screen.tapAt({ x: 1 });
 // @ts-expect-error a path swipe names both ends.
@@ -1255,10 +1278,16 @@ test.extend<{}, {}, typeof constConfig>()('narrows a target platform', async ({ 
   if (platform === 'ios') await handset.closeApp();
   platform satisfies 'api' | 'plain' | 'ios';
 });
-// With an E2EConfig type annotation, the inferred engine types are lost, so engine fixtures aren't typed.
+// With an E2EConfig type annotation, the config has no target types, so test.extend rejects it.
 const annotatedConfig: E2EConfig = mixedConfig;
-// @ts-expect-error handset is absent from the annotated config type
-test.extend<{}, {}, typeof annotatedConfig>()('names handset', async ({ handset }) => { void handset; });
+// @ts-expect-error the annotated config type is rejected
+test.extend<{}, {}, typeof annotatedConfig>();
+// @ts-expect-error the annotated config type is rejected with fixture definitions too
+test.extend<{ extra: number }, {}, typeof annotatedConfig>({ extra: async ({}, use) => { await use(1); } });
+const annotatedTarget: Target = { engine: paneEngine };
+const spreadConfig = { targets: [{ ...annotatedTarget, name: 'one' }, { ...annotatedTarget, name: 'two' }] } as const satisfies E2EConfig;
+// @ts-expect-error a target spread from an annotated Target has no engine type either
+test.extend<{}, {}, typeof spreadConfig>();
 const inferredEngine = defineEngine({ name: 'tv', version: '1.0.0', spiVersion: 1, platform: 'tv', isolation: 'worker' });
 void (inferredEngine.platform satisfies 'tv' | undefined);
 void (inferredEngine.isolation satisfies 'worker' | undefined);
@@ -1267,22 +1296,316 @@ defineEngine<{}, 'ios'>({ name: 'tv', version: '1.0.0', spiVersion: 1 });
 // @ts-expect-error the literal 'worker' requires isolation: 'worker' in the spec
 defineEngine<{}, string, 'worker'>({ name: 'tv', version: '1.0.0', spiVersion: 1 });
 
-// defineConfig keeps the config's own type, so the config type passed to
-// test.extend types the engine's fixtures.
-const definedConfig = defineConfig({ targets: [{ engine: paneEngine, app: { url: 'http://127.0.0.1:0' } }] });
-test.extend<{}, {}, typeof definedConfig>()('reads an engine fixture', async ({ pane }) => {
-  await pane.goto('/');
+// defineConfig types the services an app.command.env function receives from
+// the config's services. Data keeps its type, and each function of a
+// service's value becomes an async function.
+const mailbox = defineService({
+  async *start({ signal }) {
+    signal satisfies AbortSignal;
+
+    yield {
+      url: 'http://127.0.0.1:4010',
+      clear: () => {},
+      count: (inbox: string) => inbox.length,
+      admin: { reset: async () => true },
+      sentAt: [new Date()],
+    };
+  },
 });
-// A config from defineConfig is still an E2EConfig.
-void (definedConfig satisfies E2EConfig);
-// defineConfig refuses a key E2EConfig doesn't have, as satisfies E2EConfig does.
+
+const servicesConfig = defineConfig({
+  services: { mailbox },
+  targets: [
+    {
+      engine: paneEngine,
+      app: {
+        url: 'http://127.0.0.1:0',
+        command: {
+          executable: 'node',
+          env: async ({ services }) => {
+            services.mailbox.url satisfies string;
+            services.mailbox.clear() satisfies Promise<void>;
+            services.mailbox.count('ada') satisfies Promise<number>;
+            services.mailbox.admin.reset() satisfies Promise<boolean>;
+            // An async function's promise isn't wrapped in a second one.
+            void services.mailbox.admin.reset().then((reset) => reset satisfies boolean);
+            services.mailbox.sentAt[0] satisfies Date | undefined;
+            // @ts-expect-error the config has no service called sms
+            void services.sms;
+            // @ts-expect-error count takes a string
+            void services.mailbox.count(1);
+
+            return { PORT: '{port}', MAILBOX_URL: services.mailbox.url };
+          },
+        },
+      },
+    },
+  ],
+});
+
+// The config type passed to test.extend types the services fixture in tests, hooks, and fixtures of both scopes.
+const servicesTest = test.extend<{}, {}, typeof servicesConfig>();
+
+servicesTest.beforeEach(async ({ services }) => {
+  await services.mailbox.clear();
+});
+
+servicesTest.beforeAll(async ({ services }) => {
+  services.mailbox.url satisfies string;
+});
+
+servicesTest('reads a service', async ({ services, pane }) => {
+  (await services.mailbox.count('ada')) satisfies number;
+
+  await pane.goto(services.mailbox.url);
+
+  // @ts-expect-error a function of a service's value returns a promise in a test
+  services.mailbox.count('ada') satisfies number;
+  // @ts-expect-error the config has no service called sms
+  void services.sms;
+});
+
+test.extend<{ inbox: string }, { resetAll: () => Promise<boolean> }, typeof servicesConfig>({
+  inbox: async ({ services }, use) => {
+    await use(services.mailbox.url);
+  },
+  resetAll: [
+    async ({ services }, use) => {
+      await use(() => services.mailbox.admin.reset());
+    },
+    { scope: 'worker' },
+  ],
+});
+
+// Without the config type, services is a record of unknown values.
+test('reads a service without the config type', async ({ services }) => {
+  services satisfies Readonly<Record<string, unknown>>;
+  // @ts-expect-error a service's value is unknown without the config type
+  void services['mailbox'].url;
+});
+
+// A config without services hands env and tests an empty record.
 defineConfig({
-  targets: [{ engine: paneEngine }],
+  targets: [
+    {
+      engine: paneEngine,
+      app: {
+        url: 'http://127.0.0.1:0',
+        command: {
+          executable: 'node',
+          env: ({ services }) => {
+            // @ts-expect-error the config has no services
+            void services.mailbox;
+
+            return { PORT: '{port}' };
+          },
+        },
+      },
+    },
+  ],
+});
+
+// satisfies E2EConfig still takes a config with services, and env sees them untyped.
+void ({
+  services: { mailbox },
+  targets: [
+    {
+      engine: paneEngine,
+      app: {
+        url: 'http://127.0.0.1:4000',
+        command: {
+          executable: 'node',
+          env: ({ services }) => ({ MAILBOX: String(services['mailbox']) }),
+        },
+      },
+    },
+  ],
+} satisfies E2EConfig);
+
+// A config from defineConfig is still an E2EConfig.
+void (servicesConfig satisfies E2EConfig);
+
+// A SharedArrayBuffer can't be copied to a test. defineService refuses it,
+// and its type in a test is never.
+const counters = defineService({
+  // @ts-expect-error a SharedArrayBuffer can't be copied to a test
+  async *start() {
+    yield { shared: new SharedArrayBuffer(8), bytes: new Uint8Array(8) };
+  },
+});
+
+test.extend<{}, {}, { services: { counters: typeof counters }; targets: [{ engine: typeof paneEngine }] }>()('reads copied buffers', ({ services }) => {
+  services.counters.shared satisfies never;
+  services.counters.bytes satisfies Uint8Array;
+});
+
+defineService({
+  // @ts-expect-error a service yields an object
+  async *start() {
+    yield 'http://127.0.0.1:4010';
+  },
+});
+
+// defineService takes data, maps, sets, and functions whose arguments and
+// results are data, including interfaces.
+interface SentEmail {
+  to: string;
+  subject: string;
+}
+
+defineService({
+  async *start() {
+    const emails: SentEmail[] = [];
+
+    yield {
+      received: (address: string) => emails.filter((email) => email.to === address),
+      waitFor: async (address: string, { subject }: { subject: RegExp }) => emails.find((email) => email.to === address && subject.test(email.subject)),
+      byAddress: new Map([['ada@example.com', new Set(['Welcome'])]]),
+      sentTo: new Set([{ to: 'ada@example.com' }]),
+      reset: () => {},
+    };
+  },
+});
+
+// defineService refuses values that can't be copied to a test.
+defineService({
+  // @ts-expect-error a Promise can't be copied to a test
+  async *start() {
+    yield { ready: Promise.resolve(true) };
+  },
+});
+
+defineService({
+  // @ts-expect-error a function can't take a callback from a test
+  async *start() {
+    yield { onEmail: (listener: (to: string) => void) => listener('ada@example.com') };
+  },
+});
+
+defineService({
+  // @ts-expect-error a Response has methods, so a function can't return it to a test
+  async *start() {
+    yield { fetchInbox: async () => new Response('[]') };
+  },
+});
+
+defineService({
+  // @ts-expect-error a function inside a Map can't be copied to a test
+  async *start() {
+    yield { handlers: new Map([['welcome', () => 'sent']]) };
+  },
+});
+
+defineService({
+  // @ts-expect-error a URL loses its class when it's copied to a test
+  async *start() {
+    yield { url: new URL('http://127.0.0.1:4010') };
+  },
+});
+
+defineService({
+  // @ts-expect-error a service yields a plain object, not an array
+  async *start() {
+    yield ['http://127.0.0.1:4010'];
+  },
+});
+
+defineService({
+  // @ts-expect-error a service yields a plain object, not a Map
+  async *start() {
+    yield new Map([['url', 'http://127.0.0.1:4010']]);
+  },
+});
+
+defineService({
+  // @ts-expect-error a service yields a plain object, not a Date
+  async *start() {
+    yield new Date();
+  },
+});
+
+defineService({
+  // @ts-expect-error a service yields a plain object, not a function
+  async *start() {
+    yield () => 'http://127.0.0.1:4010';
+  },
+});
+
+declare const server: import('node:http').Server;
+
+defineService({
+  // @ts-expect-error a server's methods take callbacks
+  async *start() {
+    yield { server };
+  },
+});
+
+defineConfig({
+  targets: [
+    {
+      engine: paneEngine,
+      app: {
+        url: 'http://127.0.0.1:0',
+        command: {
+          executable: 'node',
+          // @ts-expect-error env returns string values
+          env: () => ({ PORT: 4000 }),
+        },
+      },
+    },
+  ],
+});
+
+// defineConfig takes the config's type as its first type argument.
+type PaneOnlyConfig = { readonly targets: readonly [{ readonly engine: typeof paneEngine }] };
+defineConfig<PaneOnlyConfig>({ targets: [{ engine: paneEngine }] });
+
+// defineConfig refuses a key E2EConfig doesn't have, as satisfies E2EConfig does, and still types env from services.
+defineConfig({
+  services: { mailbox },
+  targets: [
+    {
+      engine: paneEngine,
+      app: {
+        url: 'http://127.0.0.1:0',
+        command: {
+          executable: 'node',
+          env: ({ services }) => ({ MAILBOX_URL: services.mailbox.url }),
+        },
+      },
+    },
+  ],
   // @ts-expect-error E2EConfig has no key called bogus
   bogus: true,
 });
+
 // @ts-expect-error E2EConfig has no key called reporter
 defineConfig({ reporter: ['list'], targets: [{ engine: paneEngine }] });
+// @ts-expect-error E2EConfig has no key called service
+defineConfig({ service: { mailbox }, targets: [{ engine: paneEngine }] });
+
+// A service configured behind a condition may be missing from the fixture.
+declare const withMailbox: boolean;
+const optionalServicesConfig = {
+  services: withMailbox ? { mailbox } : {},
+  targets: [{ engine: paneEngine }],
+} as const satisfies E2EConfig;
+test.extend<{}, {}, typeof optionalServicesConfig>()('reads an optional service', async ({ services }) => {
+  // @ts-expect-error mailbox is missing when the condition is false
+  void services.mailbox.url;
+  void services.mailbox?.url;
+});
+
+// A service set to undefined starts nothing, and the fixture's value is undefined.
+const disabledServiceConfig = defineConfig({
+  services: { mailbox: withMailbox ? mailbox : undefined },
+  targets: [{ engine: paneEngine }],
+});
+test.extend<{}, {}, typeof disabledServiceConfig>()('reads a service set to undefined', async ({ services }) => {
+  // @ts-expect-error mailbox is undefined when the condition is false
+  void services.mailbox.url;
+  void services.mailbox?.url;
+});
 
 // A test, a group, and a call each pin a configured agent by name.
 test('as the buyer', { agent: 'buyer' }, async () => {});
@@ -1303,6 +1626,22 @@ declare const brain: StepExecutor;
 ({ targets, agents: { default: { executor: brain, model, judge: model, context: 'Plans are called tiers.', maxModelCalls: 10 } } }) satisfies E2EConfig;
 // An executor that declares vision receives the assert option as step.vision.
 ({ name: 'seeing', vision: true, runStep: async (ctx) => ({ status: 'passed', summary: ctx.step.vision === 'only' ? 'pixels' : 'tree' }) }) satisfies StepExecutor;
+// An executor may answer judgment questions on its own model, and take an extension.
+({
+  name: 'answering',
+  runStep: async () => ({ status: 'passed', summary: '' }),
+  answer: async ({ system, prompt, images, attempt, signal }) => {
+    void [system satisfies string, prompt satisfies string, images[0]?.data satisfies Uint8Array | undefined, attempt.attemptId, signal.aborted];
+    return { text: '{}', modelId: 'own', inputTokens: 1, outputTokens: 1 };
+  },
+  extend: ({ system, tools }) => {
+    void [system satisfies string | undefined, tools?.['seed']?.annotations.mutates];
+    return brain;
+  },
+}) satisfies StepExecutor;
+// @ts-expect-error an answer carries its text
+({ name: 'answering', runStep: async () => ({ status: 'passed', summary: '' }), answer: async () => ({ modelId: 'own' }) }) satisfies StepExecutor;
+brain.extend?.({ system: 'More rules.', tools: { seedCart } }) satisfies StepExecutor | undefined;
 // @ts-expect-error vision is a declaration, not a mode
 ({ name: 'seeing', vision: 'only', runStep: async () => ({ status: 'passed', summary: '' }) }) satisfies StepExecutor;
 // @ts-expect-error system belongs to the built-in agent; a custom executor brings its own prompt
@@ -1343,7 +1682,7 @@ redactStepText('text');
 // A grammar tool's result is a rendered screen: text, or text with its screenshot.
 declare const rendered: ScreenOutput;
 if (typeof rendered !== 'string') rendered.pixels.mediaType satisfies string;
-// @ts-expect-error limits left the config: maxInputTokens is per agent, the rest are fixed by the runner
+// @ts-expect-error limits left the config: maxInputTokens and maxContextBytes are per agent, the rest are fixed by the runner
 ({ targets, limits: { maxModelTokensPerCall: 1_000 } }) satisfies E2EConfig;
 
 declare const report: Report;
@@ -1404,7 +1743,7 @@ grok('grok-4', {});
 opencodeConsole('go/deepseek-v4.1-flash', {});
 
 // agents.<name>: the judge slot beside model, and every budget in one entry.
-({ targets: [{ engine }], agents: { default: { model, judge: model, judgmentTimeout: 30_000, maxSteps: 5, maxModelCalls: 10, maxObservationBytes: 1000, maxInputTokens: 32_000 } } }) satisfies E2EConfig;
+({ targets: [{ engine }], agents: { default: { model, judge: model, judgmentTimeout: 30_000, maxSteps: 5, maxModelCalls: 10, maxObservationBytes: 1000, maxInputTokens: 32_000, maxContextBytes: 32_768 } } }) satisfies E2EConfig;
 // @ts-expect-error the judge is an AI SDK instance like model; a string names no gateway model
 ({ targets: [{ engine }], agents: { default: { model, judge: 'openai/gpt-5.6-luna-fast' } } }) satisfies E2EConfig;
 // @ts-expect-error judgmentTimeout is milliseconds, not a duration string
@@ -1623,6 +1962,7 @@ void host.openSession({
   onStep: (step) => {
     step satisfies StepProgress;
     if (step.phase === 'end') step.status satisfies StepRecord['status'];
+    if (step.phase === 'end') step.cache?.mode satisfies 'self-finalized' | 'agent-concluded' | 'missed' | undefined;
   },
 } satisfies OpenSessionOptions);
 // @ts-expect-error every hosted session requires options with a name

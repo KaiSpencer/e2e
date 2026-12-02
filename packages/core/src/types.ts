@@ -11,11 +11,11 @@ import type { RecordedAction } from './cache/trace.ts';
 import type { PROJECT_TOOL_EVENT_PREFIX } from './agent/action-names.ts';
 import type { StepCacheInfo } from './run/steps.ts';
 import type { EngineHandle } from './engine/index.ts';
-import type { KeyModifier, Momentum, ScrollDirection, SelectOption, ViewportPoint } from './engine/contract.ts';
+import type { KeyModifier, Momentum, ScrollDirection, ScrollEdge, SelectOption, ViewportPoint } from './engine/contract.ts';
 import type { CacheStore } from './cache/store.ts';
-import type { ConfigBase, ConfigFixtures, FixtureDefinitions, FixtureOverrides, OmitEach, PickEach, SelectedFixtures, TestOverrides, WorkerFixtures } from './types/fixtures.ts';
+import type { ConfigBase, ConfigFixtures, FixtureDefinitions, FixtureOverrides, InferredConfig, OmitEach, PickEach, SelectedFixtures, TestOverrides, WorkerFixtures } from './types/fixtures.ts';
 
-export type { KeyModifier, Momentum, ScrollDirection, SelectOption } from './engine/contract.ts';
+export type { KeyModifier, Momentum, ScrollDirection, ScrollEdge, SelectOption } from './engine/contract.ts';
 export type { CacheReadResult, CacheStore } from './cache/store.ts';
 export type { DerivedReason } from './cache/trace.ts';
 export type { StepCacheInfo } from './run/steps.ts';
@@ -30,6 +30,7 @@ export type {
   WorkerFixtureDefinition,
   WorkerFixtures,
 } from './types/fixtures.ts';
+export type { CopyableServiceValue, Service, ServiceMap, ServiceStartContext, ServiceValue, ServiceValues } from './types/services.ts';
 export type {
   Credential,
   CredentialConfig,
@@ -534,7 +535,7 @@ export interface SwipePathOptions {
   from: ScreenPoint;
   /** Where it lifts. */
   to: ScreenPoint;
-  /** Gesture duration in milliseconds; omitted = the engine's default. */
+  /** Gesture duration, an integer from 16 through 10000 ms; omitted = the engine's default. */
   duration?: number;
   direction?: never;
   momentum?: never;
@@ -570,6 +571,16 @@ export interface Screen {
     target: Locator,
     options?: { direction?: ScrollDirection; momentum?: Momentum; timeout?: number },
   ): Promise<void>;
+  /**
+   * Scrolls a container to an edge, as far as it goes: on `screen` the
+   * screen's main scrolling content, else the content under its center; on
+   * a locator the node, or its nearest ancestor that scrolls along that axis
+   * (on a device, whatever scrolls under a drag inside the node's box, so
+   * locate the list, not a row). Resolves at
+   * once when it is there already or nothing scrolls. `timeout` bounds the
+   * whole scroll.
+   */
+  scrollTo(edge: ScrollEdge, options?: ActionOptions): Promise<void>;
   /**
    * Reads the whole screen once, without waiting, as the agent reads it: one
    * node per line, `#id role "name" text="…" [states]`, children indented,
@@ -830,6 +841,13 @@ export interface TestFixtures {
   readonly platform: string;
   /** HTTP calls, each one a step; a path resolves against the app URL. */
   readonly request: APIRequest;
+  /**
+   * Values yielded by the config's `services`, keyed by name. Each worker, each
+   * `e2e mcp` session, and each `openHost` host receives a copy of the data
+   * (sessions on one host share the same copy). Each function becomes an async
+   * function called in the process that started the services.
+   */
+  readonly services: Readonly<Record<string, unknown>>;
 }
 
 export interface SetupFixtures extends TestFixtures {
@@ -1118,6 +1136,24 @@ export interface TestAPI<Fixtures = TestFixtures, Worker = WorkerFixtures> exten
    * `COLLECTION_ERROR`, so use the `timeout` option there.
    */
   setTimeout(timeout: number): void;
+  /**
+   * Inside a running test, hook, or fixture: runs `body` as one step named
+   * `title` and returns what it returns. Reports show the title, with the
+   * calls `body` makes nested under it; steps nest. The step fails when
+   * `body` throws, and the error goes on to the test:
+   *
+   *   await test.step('Log in as test user', async () => {
+   *     await screen.getByTestId('login_button').tap();
+   *   });
+   *
+   * In a `beforeAll` or `afterAll` hook, a worker fixture, or an
+   * `openHost()` session, `body` just runs, and no report gets a step for
+   * `title`. A call from work its phase left running, such as a body or
+   * hook past its timeout, is `CANCELLED`. Any other call outside a running
+   * test, hook, fixture, or `openHost()` session, such as one at collection,
+   * is `COLLECTION_ERROR`.
+   */
+  step<T>(title: string, body: () => T | Promise<T>): Promise<T>;
   /** Registers one focused local test. CI rejects focused tests. */
   only(title: string, fn: TestFn<Fixtures & Worker>): TestCase;
   /** Registers one setup test with statically declared session outputs. */
@@ -1130,7 +1166,7 @@ export interface TestAPI<Fixtures = TestFixtures, Worker = WorkerFixtures> exten
    *
    *   export const test = base.extend<{ device: Device }>();
    */
-  extend<Extra = {}, ExtraWorker = {}, Config = unknown>(): TestAPI<
+  extend<Extra = {}, ExtraWorker = {}, Config extends InferredConfig<Config> = {}>(): TestAPI<
     ConfigBase<Fixtures, Config> & Extra & ConfigFixtures<Config, 'test'>,
     ConfigBase<Worker, Config> & ExtraWorker & ConfigFixtures<Config, 'worker'>
   >;
@@ -1185,7 +1221,7 @@ export interface TestAPI<Fixtures = TestFixtures, Worker = WorkerFixtures> exten
    * (`[fn, { scope: 'worker', auto: true }]`). A suite hook sets up the auto
    * worker fixtures of its chain, never a test fixture.
    */
-  extend<Extra = {}, ExtraWorker = {}, Config = unknown>(
+  extend<Extra = {}, ExtraWorker = {}, Config extends InferredConfig<Config> = {}>(
     fixtures: FixtureDefinitions<
       ConfigBase<Fixtures, Config> & ConfigBase<Worker, Config> & ConfigFixtures<Config, 'test'> & ConfigFixtures<Config, 'worker'>,
       Extra,
@@ -1213,7 +1249,7 @@ export interface TestAPI<Fixtures = TestFixtures, Worker = WorkerFixtures> exten
  * not a boolean, is `INVALID_ARGUMENT` before the first read.
  */
 export interface AsyncExpectation {
-  /** Inverts the matcher. A negated matcher passes after 1000 ms of continuous truth. */
+  /** Inverts the matcher. A negated matcher passes on the first read that satisfies the negation. */
   readonly not: AsyncExpectation;
   /** Waits for visibility; `visible: false` waits for hidden or absent state, as `toBeHidden`. */
   toBeVisible(options?: { visible?: boolean; timeout?: number }): Promise<void>;
@@ -1422,7 +1458,7 @@ export type SoftValueExpectation<T> = Omit<ValueExpectation<T>, 'toMatchSchema' 
 };
 
 export interface PollOptions {
-  /** Deadline in milliseconds. Default 5000. */
+  /** Deadline in milliseconds. Default `config.assertionTimeout` in an e2e test, suite hook, or `openHost()` session, else 5000. */
   timeout?: number;
   /**
    * Pause between reads in milliseconds.
@@ -1436,9 +1472,17 @@ export interface PollOptions {
 }
 
 export type PassOptions = {
-  /** Timeout in milliseconds. By default, only the phase deadline applies. */
+  /**
+   * Timeout in milliseconds. In `config.toPass` it defaults to 0: only the test, hook, or session deadline applies.
+   * On a call it defaults to the configured value when an e2e test, suite hook, or `openHost()` session
+   * supplies it, else 0. With none of them active, 0 is `INVALID_CONFIG`.
+   */
   timeout?: number;
-  /** Pauses between tries in milliseconds. Default [100, 250, 500, 1000]. The last pause is repeated. */
+  /**
+   * Pauses between tries in milliseconds. The last pause is repeated. In `config.toPass` they default to
+   * [100, 250, 500, 1000]. On a call they default to the configured value when an e2e test, suite hook,
+   * or `openHost()` session supplies it, else [100, 250, 500, 1000].
+   */
   intervals?: readonly number[];
 };
 
@@ -1536,22 +1580,48 @@ export interface Expect extends ExpectCall {
   stringMatching(sample: string | RegExp): AsymmetricMatcher;
 }
 
-export interface CommandConfig {
+/**
+ * The function form of `CommandConfig.env`.
+ *
+ * TypeScript compares the parameters of a function type one way, so a
+ * config from `defineConfig`, whose `env` reads its own services, wouldn't be
+ * an `E2EConfig`. It compares a method's parameters both ways, so the
+ * function is declared as a method and read back by name.
+ */
+type CommandEnvFunction<Services> = {
+  env(context: { readonly services: Services }): Readonly<Record<string, string>> | Promise<Readonly<Record<string, string>>>;
+}['env'];
+
+/**
+ * Configuration for an app command. `Services` is the type of `services`
+ * passed to an `env` function.
+ */
+export interface CommandConfig<Services = Readonly<Record<string, unknown>>> {
   /** Resolved with `PATH`; never shell-interpreted. */
   executable: string;
   /** Passed verbatim; `{port}` expands to the app's port. */
   args?: readonly string[];
   /** Working directory, resolved from the project root. */
   cwd?: string;
-  /** Added to the inherited set; `{port}` expands in values. */
-  env?: Readonly<Record<string, string>>;
+  /**
+   * Added to the inherited set, with `{port}` expanded in values. An `env`
+   * function is called after services start and before any app commands start.
+   * The call happens one time per run in `e2e run` and `e2e explore`, one time
+   * per session in `e2e mcp`, and one time per host in `openHost`. The function
+   * still runs when `reuseExisting` is set and a process is already running.
+   * The running process doesn't get the returned variables, and a notice is
+   * printed. The function receives the same `services` object tests get. The
+   * returned variables are validated the same way as an `env` object. Targets
+   * with the same command and the same variables share one process.
+   */
+  env?: Readonly<Record<string, string>> | CommandEnvFunction<Services>;
   /**
    * Variables copied from the runner's environment when set: exact names, or
    * prefixes ending in `*` (`'STRIPE_*'`). `env` wins over an inherited value.
    * A bare `'*'` is `INVALID_CONFIG`.
    */
   inheritEnv?: readonly string[];
-  /** Ready-probe budget in milliseconds; default 60000. Expiry is `APP_UNREACHABLE`. */
+  /** Milliseconds the `env` function gets to return, and then the ready probe gets; default 60000 each. Expiry is `APP_UNREACHABLE`. */
   startupTimeout?: number;
   /** Grace period before force-kill in milliseconds; default 10000. */
   shutdownTimeout?: number;
@@ -1602,9 +1672,10 @@ export type ResolvedLaunchArguments = readonly string[] | LaunchArgumentValues;
  * `url` it opens; a device target names the installed app (`bundleId`) or
  * the build (`appPath`) it launches. Each engine checks the fields its
  * platform needs at config load. `command` and `readyUrl` start the app for
- * this target alone.
+ * this target alone. `Services` is the type of `services` passed to a
+ * `command.env` function.
  */
-export interface TargetApp {
+export interface TargetApp<Services = Readonly<Record<string, unknown>>> {
   /**
    * Base URL of an addressable app: `app.open()` opens it and relative
    * navigation resolves against it. WHATWG-normalized; no userinfo, query, or
@@ -1666,9 +1737,10 @@ export interface TargetApp {
    * `grant` only and holds it on every page of the attempt; what it leaves
    * out is the browser's default, which headless Chromium refuses. The
    * engine checks the names its platform knows. `'all'` grants every
-   * permission the engine can grant on its platform.
+   * permission the engine can grant on its platform. An `undefined` value is
+   * the permission left out.
    */
-  permissions?: Readonly<Record<string, AppPermissionState>> | 'all' | undefined;
+  permissions?: Readonly<Record<string, AppPermissionState | undefined>> | 'all' | undefined;
   /**
    * Process the runner starts before the first test and stops at the end of
    * the run (a dev server, Metro for a debug build). Structured, never
@@ -1678,7 +1750,7 @@ export interface TargetApp {
    * same command share one process, probed at the first declaring target's
    * `readyUrl`. A release build has no command.
    */
-  command?: CommandConfig | undefined;
+  command?: CommandConfig<Services> | undefined;
   /**
    * URL polled until `command` is ready (a 200-499 status); defaults to
    * `url`, and is required without one. `{port}` in it is the port of `url`.
@@ -1692,8 +1764,10 @@ export interface TargetApp {
  * with no `engine` the target runs agent tools and `request` calls to
  * absolute URLs, and everything runs opaque.
  * The app under test is the target's `app`; the engine only drives it.
+ * `Services` is the type of `services` passed to an `app.command.env`
+ * function.
  */
-export interface Target {
+export interface Target<Services = Readonly<Record<string, unknown>>> {
   /** Label in reports and for `--target`; defaults to the platform. */
   name?: string;
   /**
@@ -1704,7 +1778,7 @@ export interface Target {
   /** The engine driving the surface: `web(...)`, `mobile(...)`, or any `defineEngine` handle. */
   engine?: EngineHandle;
   /** The app under test: what it is, where it is served, and the command that starts it. */
-  app?: TargetApp;
+  app?: TargetApp<Services>;
   /**
    * Which attempts on this target keep a trace, in place of the config's
    * `trace`; `--trace` and a test's own `trace` win over it.
@@ -1894,7 +1968,7 @@ export interface AgentOptions {
   /**
    * What the app calls things, told to every model call this agent makes,
    * act turns and judgments alike: the names of screens and menus, where a
-   * feature lives, which button submits a form. At most 16384 bytes.
+   * feature lives, which button submits a form. At most `maxContextBytes`.
    */
   context?: string;
   /** Committed actions per agent call, 1 through 100; default 25. */
@@ -1907,12 +1981,15 @@ export interface AgentOptions {
   maxObservationBytes?: number;
   /** Input tokens per model request, 1 through 1000000; default 64000. A dense screen is cut to fit under it. */
   maxInputTokens?: number;
+  /** Bytes `context` may take, 1024 through 65536; default 16384. */
+  maxContextBytes?: number;
   /**
    * Provider options every model call carries, e.g. a reasoning effort.
    * OpenAI and Azure OpenAI Responses calls also carry `store: false` and a
-   * prompt cache key unless set here.
+   * prompt cache key unless set here. An `undefined` entry is the provider
+   * left out.
    */
-  providerOptions?: ProviderOptions;
+  providerOptions?: Readonly<Record<string, ProviderOptions[string] | undefined>>;
   /** Never set: an entry is not itself a `StepExecutor`; a custom brain goes under `executor`. */
   runStep?: never;
 }
@@ -1934,8 +2011,8 @@ export type AgentConfig = AgentOptions &
          * verdict.
          */
         system?: string;
-        /** Project tools from `defineTool`, offered beside the built-in toolset. */
-        tools?: Readonly<Record<string, AgentTool>>;
+        /** Project tools from `defineTool`, offered beside the built-in toolset. An `undefined` entry is the tool left out. */
+        tools?: Readonly<Record<string, AgentTool | undefined>>;
       }
     | {
         /**
@@ -1952,13 +2029,15 @@ export type AgentConfig = AgentOptions &
 /**
  * The project half of `E2EConfig`: targets, agents, the replay cache,
  * secrets, budgets, and output. The test runner and `@e2e-dev/core` both resolve
- * it; `E2EConfig` adds the runner's reporters and test filters.
+ * it; `E2EConfig` adds the runner's reporters, test filters, and services.
+ * `Services` is the type of `services` passed to a target's
+ * `app.command.env` function.
  */
-export interface ProjectConfig {
+export interface ProjectConfig<Services = Readonly<Record<string, unknown>>> {
   /** Stable project id, 1 through 256 characters; defaults to the root `package.json` name. */
   projectId?: string;
   /** The surfaces tests run on; required, at least one, each naming its engine. */
-  targets: readonly Target[];
+  targets: readonly Target<Services>[];
   /** Test file globs relative to the project root (`*`, `?`, and a whole `**` segment; a leading `!` excludes); default every `*.e2e.ts` under `tests/`. */
   tests?: string | readonly string[];
   /** Test attempt deadline in milliseconds; default 120000. */
@@ -2026,9 +2105,10 @@ export interface ProjectConfig {
    * with; `e2e run --agent <name>` runs them with another. Every agent starts
    * from the built-in defaults: none inherits another's values. Agents never
    * cross a process boundary: workers re-resolve the config module and
-   * construct their own, exactly like model instances.
+   * construct their own, exactly like model instances. An `undefined` entry
+   * is the agent left out.
    */
-  agents?: Readonly<Record<string, AgentConfig>>;
+  agents?: Readonly<Record<string, AgentConfig | undefined>>;
   /**
    * The adaptive replay cache. Opt-out: unset means
    * `read-write`, and `'off'` disables it, as does the `--no-cache` flag,
@@ -2042,13 +2122,16 @@ export interface ProjectConfig {
    * Named accounts. `credentials.user(name).password` is the handle of a
    * credential's password, a secret named `<name>.password`; `secrets.get()`
    * never returns it, so a credential and a secret may share a name.
+   * An `undefined` entry takes its username and password from
+   * `E2E_USER_<NAME>_USERNAME` and `E2E_USER_<NAME>_PASSWORD`.
    */
-  credentials?: Readonly<Record<string, CredentialConfig>>;
+  credentials?: Readonly<Record<string, CredentialConfig | undefined>>;
   /**
    * Named values the model must never see: API keys, tokens, anything sourced
    * from the environment. `secrets.get(name)` hands a test the opaque handle;
    * the value is filled by the runner, masked in every observation, and
-   * redacted from logs and the report.
+   * redacted from logs and the report. An `undefined` entry takes its value
+   * from `E2E_SECRET_<NAME>`.
    */
-  secrets?: Readonly<Record<string, SecretConfig>>;
+  secrets?: Readonly<Record<string, SecretConfig | undefined>>;
 }

@@ -37,7 +37,10 @@ describe.each(schemas)('%s schema', (name) => {
         expect.arrayContaining([
           expect.objectContaining({ instancePath: '/run/durationMs', keyword: 'minimum' }),
           expect.objectContaining({ instancePath: '/run/shard/index', keyword: 'minimum' }),
+          expect.objectContaining({ instancePath: '/run/merge/shardDurationMs', keyword: 'minimum' }),
+          expect.objectContaining({ instancePath: '/run/merge/shards/0/index', keyword: 'minimum' }),
           expect.objectContaining({ instancePath: '/run/results/0/skip/otherShard', keyword: 'const' }),
+          expect.objectContaining({ keyword: 'minimum', instancePath: expect.stringMatching(/\/steps\/\d+\/parent$/) }),
         ]),
       );
     }
@@ -61,14 +64,17 @@ describe.each(schemas)('%s schema', (name) => {
       expect(validate.errors).toEqual([expect.objectContaining({ instancePath: '/actions', keyword: 'uniqueItems' })]);
     });
 
-    it('rejects the invalid fixture for viewportIntersection without engine/observe and for a non-boolean fileApps', () => {
+    it('rejects the invalid fixture for viewportIntersection without engine/observe, a non-boolean fileApps, and an unknown action kind', () => {
       expect(validate(readJson('fixtures', 'engine-manifest-v1.invalid.json'))).toBe(false);
       expect(validate.errors).toEqual(
         expect.arrayContaining([
           expect.objectContaining({ instancePath: '/methods', keyword: 'contains' }),
           expect.objectContaining({ instancePath: '/fileApps', keyword: 'type' }),
+          expect.objectContaining({ instancePath: '/actions/1', keyword: 'enum' }),
         ]),
       );
+      // `scrollTo`, the newest kind, is in the enum; only the made-up kind beside it fails.
+      expect(validate.errors?.some((error) => error.instancePath === '/actions/0')).toBe(false);
     });
 
     it('rejects a method listed twice', () => {
@@ -426,6 +432,28 @@ describe.each(schemas)('%s schema', (name) => {
       delete cache.reason;
       delete (cache as { derived?: string }).derived;
       expect(validate(report)).toBe(false);
+    });
+
+    it('validates run.merge provenance and rejects empty or malformed shards', () => {
+      const report = readJson('fixtures', 'report-v1.valid.json') as {
+        run: { merge?: Record<string, unknown> };
+      };
+      expect(report.run.merge).toBeDefined();
+      expect(validate(report)).toBe(true);
+      const valid = structuredClone(report.run.merge!);
+      for (const bad of [
+        { shardDurationMs: -1, shards: valid['shards'] },
+        { shardDurationMs: 100, shards: [] },
+        { shardDurationMs: 100, shards: valid['shards'], extra: true },
+        { shardDurationMs: 100, shards: [{ ...(valid['shards'] as Record<string, unknown>[])[0], index: 0 }] },
+        { shardDurationMs: 100, shards: [{ ...(valid['shards'] as Record<string, unknown>[])[0], exitCode: 5 }] },
+        { shardDurationMs: 100, shards: [{ ...(valid['shards'] as Record<string, unknown>[])[0], configDigest: 'bad' }] },
+      ]) {
+        report.run.merge = bad;
+        expect(validate(report)).toBe(false);
+      }
+      delete report.run.merge;
+      expect(validate(report)).toBe(true);
     });
   }
 });
